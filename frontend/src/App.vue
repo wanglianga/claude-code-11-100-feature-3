@@ -14,10 +14,17 @@ const nav = computed(() => {
   const items = []
   if (role === 'planner') {
     items.push({ to: '/requirements', label: '需求与排料', dot: true })
+    items.push({ to: '/change-orders', label: '设计改制单', dot: true })
     items.push({ to: '/handover', label: '项目签收', dot: true })
   }
-  if (role === 'picker') items.push({ to: '/picking', label: '领料扫码', dot: true })
-  if (role === 'cutter') items.push({ to: '/cutting', label: '分刀报工', dot: true })
+  if (role === 'picker') {
+    items.push({ to: '/picking', label: '领料扫码', dot: true })
+    items.push({ to: '/change-execution', label: '改制退回核对', dot: true })
+  }
+  if (role === 'cutter') {
+    items.push({ to: '/cutting', label: '分刀报工', dot: true })
+    items.push({ to: '/change-execution', label: '改制执行与交接', dot: true })
+  }
   if (role === 'inspector') items.push({ to: '/remnants', label: '余料验收', dot: true })
   items.push({ to: '/inventory', label: '物理库存', dot: true })
   items.push({ to: '/simulator', label: '扫码/锯切模拟端', dot: true })

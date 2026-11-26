@@ -234,6 +234,7 @@ tbody tr:hover { background: #fafbfd; }
 .stat-strip .it .v { font-size: 15px; font-weight: 650; font-family: var(--mono); }
 
 .plan-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.plan-compare .card.sel { border-color:#1f5fbf; box-shadow:0 0 0 3px rgba(31,95,191,0.12); }
 @media (max-width: 1000px) { .g3, .g4 { grid-template-columns: repeat(2, minmax(0,1fr)); } .plan-compare { grid-template-columns: 1fr; } }
 @media (max-width: 760px) {
   .shell { grid-template-columns: 1fr; }

@@ -63,6 +63,7 @@ class PieceStatus(str, enum.Enum):
     CUT = "cut"                 # 已切出，待检/待签收
     ACCEPTED = "accepted"       # 项目签收
     REJECTED = "rejected"       # 实测不合格，进入补做
+    SURPLUS = "surplus"         # 改制后转余件：实物仍在，但不再占用安装位
     SCRAPPED = "scrapped"
 
 
@@ -72,6 +73,38 @@ class RemnantStatus(str, enum.Enum):
     ACCEPTED = "accepted"       # 验收合格，取得独立可回用编号
     REJECTED = "rejected"       # 实测不足门槛或不合格
     SCRAPPED = "scrapped"
+
+
+class ChangeOrderStatus(str, enum.Enum):
+    DRAFT = "draft"             # 申请已录入，待预览/批准
+    APPROVED = "approved"       # 已批准，改制任务生效
+    IN_PROGRESS = "in_progress" # 已有改制动作执行
+    COMPLETED = "completed"
+    WITHDRAWN = "withdrawn"     # 撤回；若已开切则带后续处置
+
+
+class ChangeStrategy(str, enum.Enum):
+    KEEP = "keep"               # 保留旧件与原安装位归属
+    REMATCH = "rematch"         # 客户允许范围内重新匹配全部未安装成品
+
+
+class ModifyAction(str, enum.Enum):
+    REWORK = "rework"           # 可改制：实物裁短后继续使用
+    REMAKE = "remake"           # 需补做：另开原材
+    SURPLUS = "surplus"         # 转余件：实物保留但退出安装位
+    BLOCKED = "blocked"         # 已安装等原因，不可直接处理
+
+
+class PieceSiteStatus(str, enum.Enum):
+    WAREHOUSE = "warehouse"                 # 在仓 / 加工区
+    ON_SITE_UNINSTALLED = "on_site_uninstalled"  # 已搬到现场但未安装
+    INSTALLED = "installed"                 # 已安装
+    RETURNED = "returned"                   # 已扫码核对回仓
+
+
+class PieceTagStatus(str, enum.Enum):
+    ACTIVE = "active"           # 当前有效件位标识
+    VOID = "void"               # 已撤销（换版/改制/余件）
 
 
 class Bar(Base):
@@ -202,6 +235,20 @@ class Piece(Base):
     cut_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     note: Mapped[str] = mapped_column(Text, default="")
+
+    # ---- 实物事实（随物理件终身保留，绝不因改制单而被改写回坯料状态）----
+    # 当前实测长度：只会因实际裁短而减小，任何"改尺寸字段"都不能把短件变长。
+    actual_length_mm: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 孔位：[{"hole_id","offset_mm","diameter_mm"}]；非空表示已钻孔，永不能当无孔坯料。
+    holes: Mapped[list] = mapped_column(JSON, default=list)
+    # 饰面状态：none 未饰面 / finished 已饰面 / damaged 饰面损伤。
+    finish_status: Mapped[str] = mapped_column(String(20), default="none")
+    # 安装位（件位标识归属），如 X / Y；改制换版时随标签版本变更。
+    install_position: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    # 实物所在位置状态：在仓 / 现场未安装 / 已安装 / 已回仓。
+    site_status: Mapped[str] = mapped_column(
+        Enum(PieceSiteStatus, native_enum=False, length=24), default=PieceSiteStatus.WAREHOUSE
+    )
 
 
 class Remnant(Base):
@@ -374,4 +421,150 @@ class AuditLog(Base):
     entity: Mapped[str] = mapped_column(String(40))
     entity_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+# ===========================================================================
+# 设计改量与成品改制
+# ===========================================================================
+
+
+class ChangeOrder(Base):
+    """正式改制单（设计变更）。批准前列出四类清单，批准后才驱动实物处置。"""
+
+    __tablename__ = "change_orders"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    requirement_id: Mapped[int] = mapped_column(ForeignKey("requirements.id"), index=True)
+    title: Mapped[str] = mapped_column(String(160), default="")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(
+        Enum(ChangeOrderStatus, native_enum=False, length=20), default=ChangeOrderStatus.DRAFT
+    )
+    # 客户确认：未确认不得批准。
+    customer_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    customer_reference: Mapped[str] = mapped_column(String(80), default="")
+    # 客户是否允许未安装成品互换安装位（决定 rematch 策略是否可用）。
+    swap_allowed: Mapped[bool] = mapped_column(Boolean, default=False)
+    chosen_strategy: Mapped[str | None] = mapped_column(String(20), nullable=True)  # keep | rematch
+    # 最近一次两策略预览（结构化快照，供批准前查看）。
+    preview: Mapped[dict] = mapped_column(JSON, default=dict)
+    withdraw_note: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    approved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    lines: Mapped[list[ChangeOrderLine]] = relationship(
+        back_populates="change_order", cascade="all, delete-orphan", lazy="selectin"
+    )
+    actions: Mapped[list[ChangeAction]] = relationship(
+        back_populates="change_order", cascade="all, delete-orphan", lazy="selectin"
+    )
+
+
+class ChangeOrderLine(Base):
+    """变更行：旧安装位、旧尺寸、新尺寸、生效范围、客户确认逐行留痕。"""
+
+    __tablename__ = "change_order_lines"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    change_order_id: Mapped[int] = mapped_column(ForeignKey("change_orders.id", ondelete="CASCADE"), index=True)
+    old_position: Mapped[str] = mapped_column(String(40), index=True)
+    old_length_mm: Mapped[int] = mapped_column(Integer)
+    new_length_mm: Mapped[int] = mapped_column(Integer)
+    # 生效范围：uninstalled_only（仅未安装件）| all（含已安装位，已安装件转现场处置）。
+    scope: Mapped[str] = mapped_column(String(24), default="uninstalled_only")
+    customer_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    note: Mapped[str] = mapped_column(String(200), default="")
+
+    change_order: Mapped[ChangeOrder] = relationship(back_populates="lines", lazy="selectin")
+
+
+class ChangeAction(Base):
+    """批准后落地的逐件处置动作（可改制/需补做/转余件/不可处理）。"""
+
+    __tablename__ = "change_actions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    change_order_id: Mapped[int] = mapped_column(ForeignKey("change_orders.id", ondelete="CASCADE"), index=True)
+    action: Mapped[str] = mapped_column(String(20), index=True)  # rework | remake | surplus | blocked
+    # 被处置的实物成品（remake 无现成实物时为空）。
+    piece_id: Mapped[int | None] = mapped_column(ForeignKey("pieces.id"), nullable=True, index=True)
+    source_position: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    target_position: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    from_length_mm: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_length_mm: Mapped[int] = mapped_column(Integer)
+    # 改制锯缝与预计余段（rework：裁短损失 5mm 锯缝，被裁去长度不全部算可用余料）。
+    kerf_mm: Mapped[int] = mapped_column(Integer, default=0)
+    expected_trim_mm: Mapped[int] = mapped_column(Integer, default=0)   # 实际应裁去的总长
+    expected_offcut_mm: Mapped[int] = mapped_column(Integer, default=0)  # 预计可登记余段
+    # remake：补开的原材与新成品。
+    source_bar_id: Mapped[int | None] = mapped_column(ForeignKey("bars.id"), nullable=True)
+    replacement_piece_id: Mapped[int | None] = mapped_column(ForeignKey("pieces.id"), nullable=True)
+    # 孔位/饰面限制说明（为何不能互换等）。
+    constraint_note: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(20), default="pending")  # pending|scanned|done|blocked
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+
+    change_order: Mapped[ChangeOrder] = relationship(back_populates="actions", lazy="selectin")
+
+
+class PieceTag(Base):
+    """件位标识（标签）版本。安装现场只收到 active 版本，换版即作废旧标。"""
+
+    __tablename__ = "piece_tags"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(60), unique=True, index=True)
+    piece_id: Mapped[int] = mapped_column(ForeignKey("pieces.id"), index=True)
+    position: Mapped[str] = mapped_column(String(40), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(
+        Enum(PieceTagStatus, native_enum=False, length=12), default=PieceTagStatus.ACTIVE
+    )
+    change_order_id: Mapped[int | None] = mapped_column(ForeignKey("change_orders.id"), nullable=True)
+    void_reason: Mapped[str] = mapped_column(String(120), default="")
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    voided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ModifyJob(Base):
+    """改制裁短作业台账：source = 改制后件长 + 锯缝 + 余段 + 损耗。"""
+
+    __tablename__ = "modify_jobs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    change_order_id: Mapped[int] = mapped_column(ForeignKey("change_orders.id"), index=True)
+    change_action_id: Mapped[int] = mapped_column(ForeignKey("change_actions.id"), index=True)
+    piece_id: Mapped[int] = mapped_column(ForeignKey("pieces.id"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="open")  # open | closed | cancelled
+    source_length_mm: Mapped[int] = mapped_column(Integer)   # 改制前实物真实长度
+    result_length_mm: Mapped[int] = mapped_column(Integer, default=0)
+    kerf_total_mm: Mapped[int] = mapped_column(Integer, default=0)
+    offcut_mm: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    scrap_total_mm: Mapped[int] = mapped_column(Integer, default=0)
+    idempotency_key: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ReturnProof(Base):
+    """退回补证：现场未安装件须扫码核对回仓，不能远程当作已回仓。"""
+
+    __tablename__ = "return_proofs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    change_order_id: Mapped[int] = mapped_column(ForeignKey("change_orders.id"), index=True)
+    piece_id: Mapped[int] = mapped_column(ForeignKey("pieces.id"), index=True)
+    scan_code: Mapped[str] = mapped_column(String(80))
+    measured_length_mm: Mapped[int] = mapped_column(Integer)
+    holes_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    finish_status: Mapped[str] = mapped_column(String(20), default="none")
+    note: Mapped[str] = mapped_column(Text, default="")
+    scanned_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

@@ -215,6 +215,9 @@ async def report_cut(
     piece.status = PieceStatus.CUT
     piece.cut_at = _now()
     piece.note = note
+    # 实物真实长度随首刀固定下来：此后只能因实际裁短而减小，永不被"改字段"变长。
+    if piece.actual_length_mm is None:
+        piece.actual_length_mm = length
     locked_job.cut_length_mm += piece.length_mm
     locked_job.kerf_total_mm += KERF
     await db.flush()

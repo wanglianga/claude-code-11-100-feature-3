@@ -11,6 +11,7 @@ from ..deps import current_user, require_roles, role_value
 from ..models import (
     Bar,
     BarStatus,
+    ChangeOrder,
     CutEvent,
     CutJob,
     DeliveryItem,
@@ -18,7 +19,9 @@ from ..models import (
     PickStatus,
     PickTicket,
     Piece,
+    PieceSiteStatus,
     PieceStatus,
+    PieceTag,
     Plan,
     PlanBar,
     PlanStatus,
@@ -28,6 +31,7 @@ from ..models import (
     ReworkTask,
     User,
 )
+from ..services import change as change_service
 from ..services import execution, planning
 from ..services.common import DomainError, bar_snapshot_dict, plan_public_dict, recompute_requirement_progress
 from ..security import create_token, verify_password
@@ -309,11 +313,16 @@ async def get_requirement(
                 "id": p.id,
                 "code": p.code,
                 "length_mm": p.length_mm,
+                "actual_length_mm": p.actual_length_mm,
                 "grade": p.grade,
                 "status": p.status,
                 "cut_no": p.cut_no,
                 "bar_id": p.bar_id,
                 "plan_id": p.plan_id,
+                "install_position": p.install_position,
+                "site_status": p.site_status,
+                "hole_count": len(p.holes or []),
+                "finish_status": p.finish_status,
                 "note": p.note,
                 "signed": deliveries.get(p.id).accepted if deliveries.get(p.id) else None,
             }
@@ -850,3 +859,303 @@ async def list_users(db: AsyncSession = Depends(get_db), user: User = Depends(cu
     users = (await db.scalars(select(User).order_by(User.id))).all()
     return {"users": [{"id": u.id, "username": u.username, "display_name": u.display_name,
                        "role": role_value(u.role)} for u in users]}
+
+
+# ===========================================================================
+# 设计改量与成品改制
+# ===========================================================================
+
+
+class ChangeLineIn(BaseModel):
+    old_position: str
+    old_length_mm: int = Field(gt=0)
+    new_length_mm: int = Field(gt=0)
+    scope: str = "uninstalled_only"
+    customer_confirmed: bool = True
+    note: str = ""
+
+
+class ChangeOrderIn(BaseModel):
+    requirement_id: int
+    title: str = "设计尺寸变更"
+    reason: str = ""
+    lines: list[ChangeLineIn]
+    swap_allowed: bool = False
+    customer_confirmed: bool = True
+    customer_reference: str = ""
+
+
+@router.post("/change-orders")
+async def create_change_order(
+    body: ChangeOrderIn,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_roles("planner")),
+):
+    try:
+        order = await change_service.create_change_order(
+            db,
+            requirement_id=body.requirement_id,
+            title=body.title,
+            reason=body.reason,
+            lines=[l.model_dump() for l in body.lines],
+            swap_allowed=body.swap_allowed,
+            customer_confirmed=body.customer_confirmed,
+            customer_reference=body.customer_reference,
+            user=user,
+        )
+        await db.commit()
+    except change_service.DomainError as exc:
+        await db.rollback()
+        raise _conflict(exc) from exc
+    return await _change_payload(db, order.id)
+
+
+@router.get("/change-orders")
+async def list_change_orders(db: AsyncSession = Depends(get_db), user: User = Depends(current_user)):
+    orders = await change_service.list_change_orders(db)
+    items = []
+    for o in orders:
+        items.append(
+            {
+                "id": o.id,
+                "code": o.code,
+                "requirement_id": o.requirement_id,
+                "title": o.title,
+                "status": o.status,
+                "swap_allowed": o.swap_allowed,
+                "customer_confirmed": o.customer_confirmed,
+                "chosen_strategy": o.chosen_strategy,
+                "action_count": len(o.actions),
+                "created_at": o.created_at.isoformat() if o.created_at else None,
+            }
+        )
+    return {"change_orders": items}
+
+
+@router.get("/change-orders/{order_id}")
+async def get_change_order(order_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(current_user)):
+    order = await db.get(ChangeOrder, order_id)
+    if order is None:
+        raise HTTPException(404, "改制单不存在")
+    return await _change_payload(db, order_id)
+
+
+async def _change_payload(db: AsyncSession, order_id: int) -> dict:
+    order = await db.scalar(
+        select(ChangeOrder)
+        .where(ChangeOrder.id == order_id)
+        .options(selectinload(ChangeOrder.lines), selectinload(ChangeOrder.actions))
+        .execution_options(populate_existing=True)
+    )
+    return await change_service.change_order_dict(db, order)
+
+
+@router.post("/change-orders/{order_id}/preview")
+async def preview_change_order(order_id: int, db: AsyncSession = Depends(get_db),
+                               user: User = Depends(require_roles("planner"))):
+    order = await db.get(ChangeOrder, order_id)
+    if order is None:
+        raise HTTPException(404, "改制单不存在")
+    try:
+        preview = await change_service.preview_change_order(db, order)
+        await db.commit()
+    except change_service.DomainError as exc:
+        await db.rollback()
+        raise _conflict(exc) from exc
+    return preview
+
+
+class ApproveChangeIn(BaseModel):
+    strategy: str
+
+
+@router.post("/change-orders/{order_id}/approve")
+async def approve_change_order(order_id: int, body: ApproveChangeIn,
+                               db: AsyncSession = Depends(get_db),
+                               user: User = Depends(require_roles("planner"))):
+    try:
+        await change_service.approve_change_order(db, order_id, body.strategy, user)
+        await db.commit()
+    except change_service.DomainError as exc:
+        await db.rollback()
+        raise _conflict(exc) from exc
+    return await _change_payload(db, order_id)
+
+
+class WithdrawChangeIn(BaseModel):
+    note: str = ""
+
+
+@router.post("/change-orders/{order_id}/withdraw")
+async def withdraw_change_order(order_id: int, body: WithdrawChangeIn,
+                                db: AsyncSession = Depends(get_db),
+                                user: User = Depends(require_roles("planner"))):
+    try:
+        result = await change_service.withdraw_change_order(db, order_id, body.note or "未说明原因", user)
+        await db.commit()
+    except change_service.DomainError as exc:
+        await db.rollback()
+        raise _conflict(exc) from exc
+    return result
+
+
+class ScanVerifyIn(BaseModel):
+    scan_code: str
+
+
+@router.post("/change-orders/{order_id}/scan-verify")
+async def scan_verify(order_id: int, body: ScanVerifyIn, db: AsyncSession = Depends(get_db),
+                      user: User = Depends(require_roles("picker", "cutter"))):
+    try:
+        result = await change_service.scan_verify(db, order_id, body.scan_code, user)
+        await db.commit()
+    except change_service.DomainError as exc:
+        await db.rollback()
+        raise _conflict(exc) from exc
+    return result
+
+
+class ModifyIn(BaseModel):
+    idempotency_key: str
+    measured_offcut_mm: int | None = None
+    note: str = ""
+
+
+@router.post("/change-actions/{action_id}/modify")
+async def report_modify(action_id: int, body: ModifyIn, db: AsyncSession = Depends(get_db),
+                        user: User = Depends(require_roles("cutter"))):
+    try:
+        result = await change_service.report_modify(
+            db, action_id, idempotency_key=body.idempotency_key,
+            measured_offcut_mm=body.measured_offcut_mm, note=body.note, user=user,
+        )
+        await db.commit()
+    except change_service.DomainError as exc:
+        await db.rollback()
+        raise _conflict(exc) from exc
+    return result
+
+
+class RemakeIn(BaseModel):
+    idempotency_key: str
+    measured_length_mm: int
+
+
+@router.post("/change-actions/{action_id}/remake")
+async def confirm_remake(action_id: int, body: RemakeIn, db: AsyncSession = Depends(get_db),
+                         user: User = Depends(require_roles("cutter"))):
+    try:
+        result = await change_service.confirm_remake(
+            db, action_id, idempotency_key=body.idempotency_key,
+            measured_length_mm=body.measured_length_mm, user=user,
+        )
+        await db.commit()
+    except change_service.DomainError as exc:
+        await db.rollback()
+        raise _conflict(exc) from exc
+    return result
+
+
+@router.post("/change-actions/{action_id}/surplus")
+async def confirm_surplus(action_id: int, db: AsyncSession = Depends(get_db),
+                          user: User = Depends(require_roles("cutter", "planner"))):
+    try:
+        result = await change_service.confirm_surplus(db, action_id, user)
+        await db.commit()
+    except change_service.DomainError as exc:
+        await db.rollback()
+        raise _conflict(exc) from exc
+    return result
+
+
+@router.get("/change-orders/{order_id}/delivery-check")
+async def delivery_check(order_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(current_user)):
+    try:
+        return await change_service.delivery_check(db, order_id)
+    except change_service.DomainError as exc:
+        raise _conflict(exc) from exc
+
+
+@router.get("/piece-tags")
+async def list_piece_tags(db: AsyncSession = Depends(get_db), user: User = Depends(current_user)):
+    tags = (await db.scalars(select(PieceTag).order_by(PieceTag.id.desc()))).all()
+    return {
+        "tags": [
+            {"id": t.id, "code": t.code, "piece_id": t.piece_id, "position": t.position,
+             "version": t.version, "status": t.status, "change_order_id": t.change_order_id,
+             "void_reason": t.void_reason}
+            for t in tags
+        ]
+    }
+
+
+class TagVerifyIn(BaseModel):
+    code: str
+
+
+@router.post("/piece-tags/verify")
+async def verify_tag(body: TagVerifyIn, db: AsyncSession = Depends(get_db), user: User = Depends(current_user)):
+    try:
+        return await change_service.verify_tag_code(db, body.code)
+    except change_service.DomainError as exc:
+        raise _conflict(exc) from exc
+
+
+class PhysicalFactsIn(BaseModel):
+    install_position: str | None = None
+    holes: list[dict] = []
+    finish_status: str = "none"
+    site_status: str = "warehouse"
+    actual_length_mm: int | None = None
+
+
+@router.post("/pieces/{piece_id}/physical-facts")
+async def set_physical_facts(piece_id: int, body: PhysicalFactsIn, db: AsyncSession = Depends(get_db),
+                             user: User = Depends(require_roles("planner", "cutter", "inspector"))):
+    piece = await db.get(Piece, piece_id)
+    if piece is None:
+        raise HTTPException(404, "成品不存在")
+    if piece.status == PieceStatus.PLANNED:
+        raise HTTPException(409, detail={"message": "成品尚未实际切出，不能登记实物档案", "code": "not_cut"})
+    if body.finish_status not in ("none", "finished", "damaged"):
+        raise HTTPException(409, detail={"message": "饰面状态只能是 none/finished/damaged", "code": "bad_finish"})
+    if body.site_status not in (s.value for s in PieceSiteStatus):
+        raise HTTPException(409, detail={"message": "实物位置状态非法", "code": "bad_site_status"})
+    # 真实长度只减不增：不允许把短件通过该接口变长。
+    current = piece.actual_length_mm if piece.actual_length_mm is not None else piece.length_mm
+    if body.actual_length_mm is not None and body.actual_length_mm > current:
+        raise HTTPException(
+            409,
+            detail={"message": f"实测长度不能大于当前实物长度 {current}mm，短件不能变长",
+                    "code": "cannot_lengthen"},
+        )
+    piece.install_position = body.install_position
+    piece.holes = body.holes
+    piece.finish_status = body.finish_status
+    piece.site_status = body.site_status
+    if body.actual_length_mm is not None:
+        piece.actual_length_mm = body.actual_length_mm
+    elif piece.actual_length_mm is None:
+        piece.actual_length_mm = piece.length_mm
+    await db.commit()
+    return {"piece_id": piece.id, "install_position": piece.install_position, "holes": piece.holes,
+            "finish_status": piece.finish_status, "site_status": piece.site_status,
+            "actual_length_mm": piece.actual_length_mm}
+
+
+@router.post("/pieces/{piece_id}/issue-tag")
+async def issue_piece_tag(piece_id: int, db: AsyncSession = Depends(get_db),
+                          user: User = Depends(require_roles("planner", "cutter"))):
+    piece = await db.get(Piece, piece_id)
+    if piece is None:
+        raise HTTPException(404, "成品不存在")
+    if not piece.install_position:
+        raise HTTPException(409, detail={"message": "成品尚未登记安装位，不能发件位标识", "code": "no_position"})
+    try:
+        tag = await change_service.issue_initial_tag(db, piece)
+        await db.commit()
+    except change_service.DomainError as exc:
+        await db.rollback()
+        raise _conflict(exc) from exc
+    return {"id": tag.id, "code": tag.code, "position": tag.position, "version": tag.version,
+            "status": tag.status}

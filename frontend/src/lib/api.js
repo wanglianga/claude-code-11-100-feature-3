@@ -95,6 +95,7 @@ export const PIECE_STATUS = {
   cut: { label: '已切出·待签收', cls: 'amber' },
   accepted: { label: '已签收', cls: 'green' },
   rejected: { label: '不合格', cls: 'red' },
+  surplus: { label: '转余件', cls: 'gray' },
   scrapped: { label: '报废', cls: 'gray' },
 }
 
@@ -110,6 +111,33 @@ export const PICK_STATUS = {
   pending: { label: '待扫码确认', cls: 'amber' },
   confirmed: { label: '已锁定原材', cls: 'blue' },
   cancelled: { label: '已取消', cls: 'gray' },
+}
+
+export const CHANGE_STATUS = {
+  draft: { label: '待批准', cls: 'amber' },
+  approved: { label: '已批准·待执行', cls: 'blue' },
+  in_progress: { label: '改制执行中', cls: 'blue' },
+  completed: { label: '已完成', cls: 'green' },
+  withdrawn: { label: '已撤回', cls: 'gray' },
+}
+
+export const CHANGE_ACTION = {
+  rework: { label: '可改制', cls: 'blue' },
+  remake: { label: '需补做', cls: 'amber' },
+  surplus: { label: '转余件', cls: 'gray' },
+  blocked: { label: '已安装·不可处理', cls: 'red' },
+}
+
+export const SITE_STATUS = {
+  warehouse: { label: '在仓/加工区', cls: 'green' },
+  on_site_uninstalled: { label: '现场未安装', cls: 'amber' },
+  installed: { label: '已安装', cls: 'blue' },
+  returned: { label: '已扫码回仓', cls: 'green' },
+}
+
+export const TAG_STATUS = {
+  active: { label: '当前有效', cls: 'green' },
+  void: { label: '已作废', cls: 'red' },
 }
 
 export const fmt = (n) => (n === null || n === undefined ? '—' : new Intl.NumberFormat('zh-CN').format(n))
